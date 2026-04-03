@@ -2319,6 +2319,27 @@ func (b *Apollo) getAvailableUtxos() []UTxO.UTxO {
 	Returns:
 		*Apollo: A pointer to the Apollo object with indexes and redeemers set.
 */
+// collectRedeemers rebuilds b.redeemers from the source-of-truth maps
+// (redeemersToUTxO, stakeRedeemers, mintRedeemers) and sorts by (Tag, Index).
+func (b *Apollo) collectRedeemers() {
+	b.redeemers = b.redeemers[:0]
+	for _, redeemer := range b.redeemersToUTxO {
+		b.redeemers = append(b.redeemers, redeemer)
+	}
+	for _, redeemer := range b.stakeRedeemers {
+		b.redeemers = append(b.redeemers, redeemer)
+	}
+	for _, redeemer := range b.mintRedeemers {
+		b.redeemers = append(b.redeemers, redeemer)
+	}
+	slices.SortFunc(b.redeemers, func(a, b Redeemer.Redeemer) int {
+		if a.Tag != b.Tag {
+			return int(a.Tag) - int(b.Tag)
+		}
+		return a.Index - b.Index
+	})
+}
+
 func (b *Apollo) setRedeemerIndexes() *Apollo {
 	sorted_inputs := SortInputs(b.preselectedUtxos)
 	for i, utxo := range sorted_inputs {
@@ -2698,37 +2719,8 @@ func (b *Apollo) updateExUnits() (
 				b.mintRedeemers[k] = redeemer
 			}
 		}
-		for _, redeemer := range b.redeemersToUTxO {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.stakeRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.mintRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-
-		}
-	} else {
-		for _, redeemer := range b.redeemersToUTxO {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.stakeRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.mintRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-
 	}
-	// Sort redeemers by (Tag, Index) to ensure deterministic ordering.
-	// Without sorting, Go's map iteration produces non-deterministic order,
-	// causing different script_data_hash values on each run.
-	slices.SortFunc(b.redeemers, func(a, b Redeemer.Redeemer) int {
-		if a.Tag != b.Tag {
-			return int(a.Tag) - int(b.Tag)
-		}
-		return a.Index - b.Index
-	})
+	b.collectRedeemers()
 	return b, nil, nil
 }
 
@@ -2928,6 +2920,12 @@ func (b *Apollo) Complete() (
 	if err != nil {
 		return nil, txCbor, err
 	}
+	// RECALCULATE REDEEMER INDEXES
+	// addChangeAndFee may have appended wallet UTxOs to preselectedUtxos,
+	// shifting the sorted input positions. Recompute SPEND redeemer indices
+	// and rebuild the redeemers slice so they point to the correct inputs.
+	b = b.setRedeemerIndexes()
+	b.collectRedeemers()
 	//FINALIZE TX
 	body, err := b.buildTxBody()
 	if err != nil {
@@ -4022,37 +4020,8 @@ func (b *Apollo) updateExUnitsExact(
 				b.mintRedeemers[k] = redeemer
 			}
 		}
-		for _, redeemer := range b.redeemersToUTxO {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.stakeRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.mintRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-
-		}
-	} else {
-		for _, redeemer := range b.redeemersToUTxO {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.stakeRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-		for _, redeemer := range b.mintRedeemers {
-			b.redeemers = append(b.redeemers, redeemer)
-		}
-
 	}
-	// Sort redeemers by (Tag, Index) to ensure deterministic ordering.
-	// Without sorting, Go's map iteration produces non-deterministic order,
-	// causing different script_data_hash values on each run.
-	slices.SortFunc(b.redeemers, func(a, b Redeemer.Redeemer) int {
-		if a.Tag != b.Tag {
-			return int(a.Tag) - int(b.Tag)
-		}
-		return a.Index - b.Index
-	})
+	b.collectRedeemers()
 	return b, nil, nil
 }
 

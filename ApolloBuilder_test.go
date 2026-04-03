@@ -11,7 +11,10 @@ import (
 	"github.com/Salvionied/apollo"
 	"github.com/Salvionied/apollo/serialization"
 	"github.com/Salvionied/apollo/serialization/Address"
+	"github.com/Salvionied/apollo/serialization/Asset"
+	"github.com/Salvionied/apollo/serialization/AssetName"
 	"github.com/Salvionied/apollo/serialization/MultiAsset"
+	"github.com/Salvionied/apollo/serialization/Policy"
 	"github.com/Salvionied/apollo/serialization/PlutusData"
 	"github.com/Salvionied/apollo/serialization/Redeemer"
 	"github.com/Salvionied/apollo/serialization/Transaction"
@@ -1496,5 +1499,200 @@ func TestPayToContractWithV3ReferenceScript(t *testing.T) {
 	}
 	if outputs[0].PostAlonzo.Datum == nil {
 		t.Fatal("Expected inline datum to be set on output")
+	}
+}
+
+// TestRedeemerIndexesAfterAddChangeAndFee verifies that SPEND redeemer indices
+// are correct even when addChangeAndFee inserts additional wallet UTxOs into
+// preselectedUtxos. The script UTxOs carry many native tokens so that the change
+// output requires more lovelace than available from just the script inputs,
+// forcing addChangeAndFee to select a wallet UTxO which shifts sorted positions.
+func TestRedeemerIndexesAfterAddChangeAndFee(t *testing.T) {
+	cc := apollo.NewEmptyBackend()
+
+	// 32-byte txIds. Hex sort: "0200..." < "1100..." < "9900..."
+	// walletUtxo1 sorts before both scripts; when addChangeAndFee picks it,
+	// both script inputs shift right in the sorted input set.
+	txId1 := make([]byte, 32)
+	txId1[0] = 0x11
+	txIdW1 := make([]byte, 32)
+	txIdW1[0] = 0x02
+	txIdW2 := make([]byte, 32)
+	txIdW2[0] = 0x55
+	txId2 := make([]byte, 32)
+	txId2[0] = 0x99
+
+	// Build multi-asset values with many distinct policies so that the change
+	// output is large enough to push minLovelace above available change,
+	// forcing addChangeAndFee to select extra wallet UTxOs.
+	assets1 := MultiAsset.MultiAsset[int64]{}
+	assets2 := MultiAsset.MultiAsset[int64]{}
+	for i := 0; i < 10; i++ {
+		policy := Policy.PolicyId{
+			Value: fmt.Sprintf("%056x", i+1),
+		}
+		sa := Asset.Asset[int64]{}
+		for j := 0; j < 3; j++ {
+			name := AssetName.NewAssetNameFromString(fmt.Sprintf("t%d%d", i, j))
+			sa[name] = 100
+		}
+		if i < 5 {
+			assets1[policy] = sa
+		} else {
+			assets2[policy] = sa
+		}
+	}
+
+	scriptUtxo1 := UTxO.UTxO{
+		Input: TransactionInput.TransactionInput{
+			TransactionId: txId1,
+			Index:         0,
+		},
+		Output: TransactionOutput.SimpleTransactionOutput(
+			decoded_addr,
+			Value.SimpleValue(2_500_000, assets1),
+		),
+	}
+	scriptUtxo2 := UTxO.UTxO{
+		Input: TransactionInput.TransactionInput{
+			TransactionId: txId2,
+			Index:         0,
+		},
+		Output: TransactionOutput.SimpleTransactionOutput(
+			decoded_addr,
+			Value.SimpleValue(2_500_000, assets2),
+		),
+	}
+
+	// Two wallet UTxOs: walletUtxo1 is the largest ADA-only so SortUtxos
+	// picks it first in addChangeAndFee. walletUtxo2 provides additional
+	// liquidity for collateral / estimation.
+	walletUtxo1 := UTxO.UTxO{
+		Input: TransactionInput.TransactionInput{
+			TransactionId: txIdW1,
+			Index:         0,
+		},
+		Output: TransactionOutput.SimpleTransactionOutput(
+			decoded_addr,
+			Value.SimpleValue(20_000_000, nil),
+		),
+	}
+	walletUtxo2 := UTxO.UTxO{
+		Input: TransactionInput.TransactionInput{
+			TransactionId: txIdW2,
+			Index:         0,
+		},
+		Output: TransactionOutput.SimpleTransactionOutput(
+			decoded_addr,
+			Value.SimpleValue(15_000_000, nil),
+		),
+	}
+
+	redeemer1 := Redeemer.Redeemer{
+		Tag:   Redeemer.SPEND,
+		Index: 0,
+		Data: PlutusData.PlutusData{
+			TagNr:          121,
+			PlutusDataType: PlutusData.PlutusBytes,
+			Value:          []byte("execute"),
+		},
+	}
+	redeemer2 := Redeemer.Redeemer{
+		Tag:   Redeemer.SPEND,
+		Index: 0,
+		Data: PlutusData.PlutusData{
+			TagNr:          121,
+			PlutusDataType: PlutusData.PlutusBytes,
+			Value:          []byte("void"),
+		},
+	}
+
+	datum := PlutusData.PlutusData{
+		TagNr:          121,
+		PlutusDataType: PlutusData.PlutusBytes,
+		Value:          []byte("datum"),
+	}
+
+	apollob := apollo.New(&cc).
+		SetChangeAddress(decoded_addr).
+		AddLoadedUTxOs(walletUtxo1, walletUtxo2).
+		CollectFrom(scriptUtxo1, redeemer1).
+		CollectFrom(scriptUtxo2, redeemer2).
+		AttachDatum(&datum).
+		AttachV1Script([]byte("test script")).
+		PayToAddressBech32(
+			"addr1qxajla3qcrwckzkur8n0lt02rg2sepw3kgkstckmzrz4ccfm3j9pqrqkea3tns46e3qy2w42vl8dvvue8u45amzm3rjqvv2nxh",
+			2_000_000,
+		).
+		SetEstimationExUnitsRequired()
+
+	built, _, err := apollob.Complete()
+	if err != nil {
+		t.Fatalf("Complete() failed: %v", err)
+	}
+
+	inputs := built.GetTx().TransactionBody.Inputs
+	if len(inputs) < 3 {
+		t.Fatalf("Expected at least 3 inputs, got %d", len(inputs))
+	}
+
+	// Sort inputs the same way setRedeemerIndexes does (by hex txId, then index)
+	type indexedInput struct {
+		hexTxId string
+		idx     int
+	}
+	sorted := make([]indexedInput, len(inputs))
+	for i, inp := range inputs {
+		sorted[i] = indexedInput{
+			hexTxId: hex.EncodeToString(inp.TransactionId),
+			idx:     inp.Index,
+		}
+	}
+	for i := 1; i < len(sorted); i++ {
+		for j := i; j > 0; j-- {
+			if sorted[j].hexTxId < sorted[j-1].hexTxId ||
+				(sorted[j].hexTxId == sorted[j-1].hexTxId && sorted[j].idx < sorted[j-1].idx) {
+				sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+			}
+		}
+	}
+
+	// Find the sorted positions of the two script inputs
+	script1Hex := hex.EncodeToString(txId1)
+	script2Hex := hex.EncodeToString(txId2)
+	script1Pos, script2Pos := -1, -1
+	for i, s := range sorted {
+		if s.hexTxId == script1Hex {
+			script1Pos = i
+		}
+		if s.hexTxId == script2Hex {
+			script2Pos = i
+		}
+	}
+
+	if script1Pos == -1 || script2Pos == -1 {
+		t.Fatalf("Script inputs not found in tx inputs (pos1=%d, pos2=%d)", script1Pos, script2Pos)
+	}
+
+	// Verify SPEND redeemers point to the script inputs, not wallet UTxOs
+	redeemers := built.GetTx().TransactionWitnessSet.Redeemer
+	spendRedeemers := make([]Redeemer.Redeemer, 0)
+	for _, r := range redeemers {
+		if r.Tag == Redeemer.SPEND {
+			spendRedeemers = append(spendRedeemers, r)
+		}
+	}
+	if len(spendRedeemers) != 2 {
+		t.Fatalf("Expected 2 SPEND redeemers, got %d", len(spendRedeemers))
+	}
+
+	expectedIndices := map[int]bool{script1Pos: true, script2Pos: true}
+	for _, r := range spendRedeemers {
+		if !expectedIndices[r.Index] {
+			t.Errorf(
+				"SPEND redeemer has Index=%d, expected one of %v (script positions in sorted inputs)",
+				r.Index, expectedIndices,
+			)
+		}
 	}
 }
